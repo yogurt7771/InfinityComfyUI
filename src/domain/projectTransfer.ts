@@ -1,5 +1,10 @@
 import JSZip from 'jszip'
-import { collectProjectAssetFiles, hydrateProjectAssetFiles, type ProjectAssetFileEntry } from './projectAssets'
+import {
+  collectProjectAssetFiles,
+  hydrateProjectAssetFiles,
+  projectWithoutEmbeddedMedia,
+  type ProjectAssetFileEntry,
+} from './projectAssets'
 import type { ConfigPackage, FullProjectPackage } from './projectPackage'
 
 export type ProjectTransferPayload = {
@@ -16,6 +21,18 @@ function downloadBlob(filename: string, blob: Blob) {
   anchor.click()
   URL.revokeObjectURL(url)
 }
+
+/** The zip in chunks: one buffer of the whole archive would cap the package size well below the media it can hold. */
+const zipToBlob = (zip: JSZip) =>
+  new Promise<Blob>((resolve, reject) => {
+    const parts: BlobPart[] = []
+    zip
+      .generateInternalStream({ type: 'uint8array' })
+      .on('data', (chunk) => parts.push(chunk as Uint8Array<ArrayBuffer>))
+      .on('error', reject)
+      .on('end', () => resolve(new Blob(parts, { type: 'application/zip' })))
+      .resume()
+  })
 
 const unsafeDownloadCharacters = new Set(['<', '>', ':', '"', '/', '\\', '|', '?', '*', '#', '%', '&'])
 
@@ -56,7 +73,7 @@ export async function downloadPackage(
   for (const file of files) {
     zip.file(file.path, file.blob)
   }
-  downloadBlob(filename, await zip.generateAsync({ type: 'blob' }))
+  downloadBlob(filename, await zipToBlob(zip))
 }
 
 export async function downloadProjectPackage(
@@ -68,7 +85,7 @@ export async function downloadProjectPackage(
     filename,
     {
       'manifest.json': pkg.manifest,
-      'project.json': pkg.project,
+      'project.json': projectWithoutEmbeddedMedia(pkg.project, assetFiles.manifest),
       'config/assets.json': assetFiles.manifest,
     },
     assetFiles.files,

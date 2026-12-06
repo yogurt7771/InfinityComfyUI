@@ -131,12 +131,32 @@ const resourcesByAssetId = (project: ProjectState) => {
   return resources
 }
 
+/** Data that only lives in this browser: inline bytes, an object URL or the IndexedDB asset cache. */
+const isLocalMediaUrl = (url: string) =>
+  url.startsWith('data:') || url.startsWith('blob:') || url.startsWith(cachedAssetPrefix)
+
+/**
+ * Every media value (`{assetId, url, ...}`) anywhere in the project: resources, and the copies runs keep in their task
+ * snapshots and result metadata.
+ */
+const visitMediaValues = (node: unknown, visit: (media: MediaResourceValue) => void) => {
+  if (!node || typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    for (const item of node) visitMediaValues(item, visit)
+    return
+  }
+  const record = node as Record<string, unknown>
+  if (typeof record.assetId === 'string' && typeof record.url === 'string') visit(record as unknown as MediaResourceValue)
+  for (const value of Object.values(record)) visitMediaValues(value, visit)
+}
+
 const assetRecordForId = (
   assetId: string,
   asset: AssetRecord | undefined,
   resources: Resource[],
+  snapshotMedia?: MediaResourceValue,
 ): Omit<AssetRecord, 'createdAt'> => {
-  const media = resources.map(mediaValue).find(Boolean)
+  const media = resources.map(mediaValue).find(Boolean) ?? snapshotMedia
   return {
     id: assetId,
     name: asset?.name ?? media?.filename ?? resources[0]?.name ?? assetId,
@@ -151,14 +171,21 @@ export async function collectProjectAssetFiles(
   loadBlob: (url: string) => Promise<Blob> = loadUrlBlob,
 ): Promise<CollectedProjectAssetFiles> {
   const resourcesByAsset = resourcesByAssetId(project)
-  const assetIds = new Set([...Object.keys(project.assets), ...resourcesByAsset.keys()])
+  // Media only a run snapshot still holds (its resource was deleted since) travels as a file too.
+  const snapshotMedia = new Map<string, MediaResourceValue>()
+  visitMediaValues(project, (media) => {
+    if (!project.assets[media.assetId] && !resourcesByAsset.has(media.assetId) && isLocalMediaUrl(media.url)) {
+      snapshotMedia.set(media.assetId, media)
+    }
+  })
+  const assetIds = new Set([...Object.keys(project.assets), ...resourcesByAsset.keys(), ...snapshotMedia.keys()])
   const manifest: ProjectAssetFileManifestEntry[] = []
   const files: ProjectAssetFileEntry[] = []
 
   for (const assetId of assetIds) {
     const resources = resourcesByAsset.get(assetId) ?? []
-    const asset = assetRecordForId(assetId, project.assets[assetId], resources)
-    const media = resources.map(mediaValue).find(Boolean)
+    const asset = assetRecordForId(assetId, project.assets[assetId], resources, snapshotMedia.get(assetId))
+    const media = resources.map(mediaValue).find(Boolean) ?? snapshotMedia.get(assetId)
     const url = asset.blobUrl ?? media?.url
     const baseManifest = {
       id: assetId,
@@ -193,6 +220,23 @@ export async function collectProjectAssetFiles(
   return { manifest, files }
 }
 
+/**
+ * The project as it goes into `project.json`: media whose bytes travel as package files keep only their asset id, so the
+ * JSON stays small however large the media are (inline copies made it exceed the JS string limit).
+ */
+export function projectWithoutEmbeddedMedia(project: ProjectState, manifest: ProjectAssetFileManifestEntry[]): ProjectState {
+  const embedded = new Set(manifest.filter((entry) => entry.file).map((entry) => entry.id))
+  const stripped = structuredClone(project) as ProjectState
+  for (const assetId of embedded) {
+    const asset = stripped.assets[assetId]
+    if (asset?.blobUrl && isLocalMediaUrl(asset.blobUrl)) delete asset.blobUrl
+  }
+  visitMediaValues(stripped, (media) => {
+    if (embedded.has(media.assetId) && isLocalMediaUrl(media.url)) media.url = ''
+  })
+  return stripped
+}
+
 export async function hydrateProjectAssetFiles(
   project: ProjectState,
   manifest: ProjectAssetFileManifestEntry[] | undefined,
@@ -200,6 +244,7 @@ export async function hydrateProjectAssetFiles(
 ): Promise<ProjectState> {
   if (!manifest?.length) return project
   const hydrated = structuredClone(project) as ProjectState
+  const loaded = new Map<string, { dataUrl: string; mimeType: string; sizeBytes: number }>()
 
   for (const entry of manifest) {
     if (!entry.file) continue
@@ -209,6 +254,7 @@ export async function hydrateProjectAssetFiles(
     const mimeType = blob.type || entry.mimeType || 'application/octet-stream'
     const dataUrl = await blobToDataUrl(blob, mimeType)
     const sizeBytes = blob.size || entry.sizeBytes || 0
+    loaded.set(entry.id, { dataUrl, mimeType, sizeBytes })
     const existingAsset = hydrated.assets[entry.id]
     hydrated.assets[entry.id] = {
       id: entry.id,
@@ -218,18 +264,21 @@ export async function hydrateProjectAssetFiles(
       blobUrl: dataUrl,
       createdAt: existingAsset?.createdAt ?? hydrated.project.createdAt,
     }
-
-    for (const resource of Object.values(hydrated.resources)) {
-      const media = mediaValue(resource)
-      if (!media || media.assetId !== entry.id) continue
-      resource.value = {
-        ...media,
-        url: dataUrl,
-        mimeType,
-        sizeBytes,
-      }
-    }
   }
+
+  // Resources take the packaged file whatever they pointed at; run snapshots get it back where the export left it out.
+  const resourceMedia = new Set<unknown>()
+  for (const resource of Object.values(hydrated.resources)) {
+    const media = mediaValue(resource)
+    const file = media ? loaded.get(media.assetId) : undefined
+    if (!media || !file) continue
+    resource.value = { ...media, url: file.dataUrl, mimeType: file.mimeType, sizeBytes: file.sizeBytes }
+    resourceMedia.add(resource.value)
+  }
+  visitMediaValues(hydrated, (media) => {
+    const file = loaded.get(media.assetId)
+    if (file && !resourceMedia.has(media) && (media.url === '' || isLocalMediaUrl(media.url))) media.url = file.dataUrl
+  })
 
   return hydrated
 }
