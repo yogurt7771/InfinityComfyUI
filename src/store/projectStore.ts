@@ -71,7 +71,16 @@ import {
   type LocalTransformOutputValue,
 } from '../domain/localTransforms'
 import { createConfigPackage, createProjectPackage, type ConfigPackage, type FullProjectPackage } from '../domain/projectPackage'
-import { blobToDataUrl, cacheProjectAssetBlob, readCachedProjectAssetBlob } from '../domain/projectAssets'
+import {
+  blobToDataUrl,
+  cacheProjectAssetBlob,
+  localMediaByAsset,
+  projectWithoutMedia,
+  readCachedProjectAssetBlob,
+  restoreProjectMedia,
+  type InlineProjectMedia,
+  type LoadedProjectAsset,
+} from '../domain/projectAssets'
 import { randomizeWorkflowSeeds } from '../domain/seed'
 import { selectEndpoint } from '../domain/scheduler'
 import {
@@ -302,9 +311,18 @@ export type ProjectLibraryPackage = {
   projects: Record<string, ProjectState>
 }
 
+type DesktopProjectRef = { id: string; name: string }
+
 type DesktopProjectStorage = {
-  loadProjectLibrary: () => Promise<ProjectLibraryPackage | undefined>
+  /** Projects come without the media stored as files; `storedAssets` lists those per project, to load one by one. */
+  loadProjectLibrary: () => Promise<(ProjectLibraryPackage & { storedAssets?: Record<string, string[]> }) | undefined>
   saveProjectLibrary: (payload: ProjectLibraryPackage) => Promise<{ ok: boolean; rootPath?: string; error?: string }>
+  loadProjectAsset?: (project: DesktopProjectRef, assetId: string) => Promise<LoadedProjectAsset | undefined>
+  missingProjectAssets?: (project: DesktopProjectRef, assetIds: string[]) => Promise<string[]>
+  saveProjectAsset?: (
+    project: DesktopProjectRef,
+    asset: InlineProjectMedia & { assetId: string },
+  ) => Promise<{ ok: boolean; file?: string; error?: string }>
 }
 
 declare global {
@@ -10371,6 +10389,63 @@ const startIndexedDbProjectPersistence = () => {
   })
 }
 
+const desktopProjectRef = (project: ProjectState): DesktopProjectRef => ({
+  id: project.project.id,
+  name: project.project.name,
+})
+
+/**
+ * The library as the desktop save sends it: each medium goes to the project folder once, in a message of its own, and
+ * the library leaves out the data of every medium stored that way. Sending every inline copy (resources, run snapshots)
+ * in one message crashed the window once a project held a few large videos.
+ */
+const desktopLibraryWithMediaStored = async (storage: DesktopProjectStorage, library: ProjectLibraryPackage) => {
+  const { missingProjectAssets, saveProjectAsset } = storage
+  if (!missingProjectAssets || !saveProjectAsset) return library
+
+  const projects: Record<string, ProjectState> = {}
+  for (const [projectId, project] of Object.entries(library.projects)) {
+    const media = localMediaByAsset(project)
+    if (media.size === 0) {
+      projects[projectId] = project
+      continue
+    }
+    const projectRef = desktopProjectRef(project)
+    const missing = new Set(await missingProjectAssets(projectRef, [...media.keys()]))
+    const stored = new Set<string>()
+    for (const [assetId, item] of media) {
+      if (missing.has(assetId)) {
+        const result = await saveProjectAsset(projectRef, { assetId, ...item }).catch(() => undefined)
+        if (!result?.ok) continue
+      }
+      stored.add(assetId)
+    }
+    projects[projectId] = projectWithoutMedia(project, stored)
+  }
+  return { ...library, projects }
+}
+
+/** Loads, one message per medium, the media the desktop library came without, and puts them back by asset id. */
+const desktopLibraryWithMediaLoaded = async (
+  storage: DesktopProjectStorage,
+  library: Awaited<ReturnType<DesktopProjectStorage['loadProjectLibrary']>>,
+) => {
+  const { loadProjectAsset } = storage
+  if (!library?.storedAssets || !loadProjectAsset) return library
+
+  for (const [projectId, assetIds] of Object.entries(library.storedAssets)) {
+    const project = library.projects[projectId]
+    if (!project || assetIds.length === 0) continue
+    const loaded = new Map<string, LoadedProjectAsset>()
+    for (const assetId of assetIds) {
+      const file = await loadProjectAsset(desktopProjectRef(project), assetId).catch(() => undefined)
+      if (file?.dataUrl) loaded.set(assetId, file)
+    }
+    restoreProjectMedia(project, loaded)
+  }
+  return library
+}
+
 const startDesktopProjectPersistence = (storage: DesktopProjectStorage) => {
   let saveTimer: number | undefined
   let loadSettled = false
@@ -10411,7 +10486,7 @@ const startDesktopProjectPersistence = (storage: DesktopProjectStorage) => {
     const nextLibrary = serializeProjectLibrary(state)
     if (sameProjectLibraryState(state, lastSavedLibraryState)) return true
     try {
-      const result = await storage.saveProjectLibrary(nextLibrary)
+      const result = await storage.saveProjectLibrary(await desktopLibraryWithMediaStored(storage, nextLibrary))
       if (!result?.ok) return false
       lastSavedLibraryState = state
       return true
@@ -10434,6 +10509,7 @@ const startDesktopProjectPersistence = (storage: DesktopProjectStorage) => {
 
   void storage
     .loadProjectLibrary()
+    .then((savedLibrary) => desktopLibraryWithMediaLoaded(storage, savedLibrary))
     .then((savedLibrary) => {
       const now = new Date().toISOString()
       const safeToPersist = savedLibrary === undefined || loadProjectLibrary(savedLibrary, now, applyLoadedState)

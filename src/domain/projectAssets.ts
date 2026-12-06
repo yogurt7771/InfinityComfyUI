@@ -237,6 +237,46 @@ export function projectWithoutEmbeddedMedia(project: ProjectState, manifest: Pro
   return stripped
 }
 
+export type LoadedProjectAsset = {
+  dataUrl: string
+  mimeType: string
+  sizeBytes: number
+  name?: string
+}
+
+/**
+ * Puts loaded asset bytes back into the project by asset id, in place: asset records, resources (whatever they pointed
+ * at) and the run snapshot / result copies stored without their data. Every reference shares the one data URL string.
+ */
+export function restoreProjectMedia(project: ProjectState, loaded: Map<string, LoadedProjectAsset>): ProjectState {
+  for (const [assetId, file] of loaded) {
+    const existingAsset = project.assets[assetId]
+    project.assets[assetId] = {
+      id: assetId,
+      name: existingAsset?.name ?? file.name ?? assetId,
+      mimeType: file.mimeType,
+      sizeBytes: file.sizeBytes,
+      blobUrl: file.dataUrl,
+      createdAt: existingAsset?.createdAt ?? project.project.createdAt,
+    }
+  }
+
+  const resourceMedia = new Set<unknown>()
+  for (const resource of Object.values(project.resources)) {
+    const media = mediaValue(resource)
+    const file = media ? loaded.get(media.assetId) : undefined
+    if (!media || !file) continue
+    resource.value = { ...media, url: file.dataUrl, mimeType: file.mimeType, sizeBytes: file.sizeBytes }
+    resourceMedia.add(resource.value)
+  }
+  visitMediaValues(project, (media) => {
+    const file = loaded.get(media.assetId)
+    if (file && !resourceMedia.has(media) && (media.url === '' || isLocalMediaUrl(media.url))) media.url = file.dataUrl
+  })
+
+  return project
+}
+
 export async function hydrateProjectAssetFiles(
   project: ProjectState,
   manifest: ProjectAssetFileManifestEntry[] | undefined,
@@ -244,7 +284,7 @@ export async function hydrateProjectAssetFiles(
 ): Promise<ProjectState> {
   if (!manifest?.length) return project
   const hydrated = structuredClone(project) as ProjectState
-  const loaded = new Map<string, { dataUrl: string; mimeType: string; sizeBytes: number }>()
+  const loaded = new Map<string, LoadedProjectAsset>()
 
   for (const entry of manifest) {
     if (!entry.file) continue
@@ -252,33 +292,74 @@ export async function hydrateProjectAssetFiles(
     if (!blob) continue
 
     const mimeType = blob.type || entry.mimeType || 'application/octet-stream'
-    const dataUrl = await blobToDataUrl(blob, mimeType)
-    const sizeBytes = blob.size || entry.sizeBytes || 0
-    loaded.set(entry.id, { dataUrl, mimeType, sizeBytes })
-    const existingAsset = hydrated.assets[entry.id]
-    hydrated.assets[entry.id] = {
-      id: entry.id,
-      name: existingAsset?.name ?? entry.name ?? entry.id,
+    loaded.set(entry.id, {
+      dataUrl: await blobToDataUrl(blob, mimeType),
       mimeType,
-      sizeBytes,
-      blobUrl: dataUrl,
-      createdAt: existingAsset?.createdAt ?? hydrated.project.createdAt,
+      sizeBytes: blob.size || entry.sizeBytes || 0,
+      name: entry.name,
+    })
+  }
+
+  return restoreProjectMedia(hydrated, loaded)
+}
+
+export type InlineProjectMedia = {
+  dataUrl: string
+  name?: string
+  mimeType: string
+}
+
+const isDataUrl = (url: unknown): url is string => typeof url === 'string' && url.startsWith('data:')
+
+/** One inline (`data:`) copy of each medium the project holds, by asset id: the asset record's, else the first found. */
+export function localMediaByAsset(project: ProjectState): Map<string, InlineProjectMedia> {
+  const media = new Map<string, InlineProjectMedia>()
+  for (const asset of Object.values(project.assets)) {
+    if (isDataUrl(asset.blobUrl)) media.set(asset.id, { dataUrl: asset.blobUrl, name: asset.name, mimeType: asset.mimeType })
+  }
+  visitMediaValues(project, (value) => {
+    if (!media.has(value.assetId) && isDataUrl(value.url)) {
+      media.set(value.assetId, { dataUrl: value.url, name: value.filename, mimeType: value.mimeType })
     }
-  }
-
-  // Resources take the packaged file whatever they pointed at; run snapshots get it back where the export left it out.
-  const resourceMedia = new Set<unknown>()
-  for (const resource of Object.values(hydrated.resources)) {
-    const media = mediaValue(resource)
-    const file = media ? loaded.get(media.assetId) : undefined
-    if (!media || !file) continue
-    resource.value = { ...media, url: file.dataUrl, mimeType: file.mimeType, sizeBytes: file.sizeBytes }
-    resourceMedia.add(resource.value)
-  }
-  visitMediaValues(hydrated, (media) => {
-    const file = loaded.get(media.assetId)
-    if (file && !resourceMedia.has(media) && (media.url === '' || isLocalMediaUrl(media.url))) media.url = file.dataUrl
   })
+  return media
+}
 
-  return hydrated
+const withoutInlineMedia = (node: unknown, assetIds: Set<string>): unknown => {
+  if (!node || typeof node !== 'object') return node
+  if (Array.isArray(node)) {
+    let changed = false
+    const items = node.map((item) => {
+      const next = withoutInlineMedia(item, assetIds)
+      if (next !== item) changed = true
+      return next
+    })
+    return changed ? items : node
+  }
+
+  const record = node as Record<string, unknown>
+  let copy: Record<string, unknown> | undefined
+  for (const [key, value] of Object.entries(record)) {
+    const next = withoutInlineMedia(value, assetIds)
+    if (next === value) continue
+    copy ??= { ...record }
+    copy[key] = next
+  }
+  if (typeof record.assetId === 'string' && isDataUrl(record.url) && assetIds.has(record.assetId)) {
+    copy ??= { ...record }
+    copy.url = ''
+  }
+  if (typeof record.id === 'string' && isDataUrl(record.blobUrl) && assetIds.has(record.id)) {
+    copy ??= { ...record }
+    delete copy.blobUrl
+  }
+  return copy ?? record
+}
+
+/**
+ * The project without the inline data of these assets (stored elsewhere and restored by id with `restoreProjectMedia`).
+ * Only the objects on the way to a removed data URL are copied; the project itself is left as it is.
+ */
+export function projectWithoutMedia(project: ProjectState, assetIds: Set<string>): ProjectState {
+  return assetIds.size ? (withoutInlineMedia(project, assetIds) as ProjectState) : project
 }
