@@ -37,6 +37,49 @@ const readJson = async (filePath) => {
 
 const readJsonOrUndefined = (filePath) => readJson(filePath).catch(() => undefined)
 
+/** Suffix of the untouched copy kept of a save written before v5.39.2 (media inline), made before its first rewrite. */
+const LEGACY_BACKUP_SUFFIX = '.pre-v5.39.2.bak'
+
+// How an inline media value looks in a JSON file (saves have always been written with two-space indentation).
+const INLINE_MEDIA_PATTERNS = ['"url": "data:', '"blobUrl": "data:', '"url":"data:', '"blobUrl":"data:'].map((text) =>
+  Buffer.from(text),
+)
+
+/** Whether a saved JSON file holds media inline, read in chunks (an older save can be hundreds of MB). */
+const fileHasInlineMedia = async (filePath) => {
+  const handle = await fs.open(filePath, 'r').catch(() => undefined)
+  if (!handle) return false
+  try {
+    const chunk = Buffer.alloc(4 * 1024 * 1024)
+    const overlap = Math.max(...INLINE_MEDIA_PATTERNS.map((pattern) => pattern.length))
+    let carry = Buffer.alloc(0)
+    let position = 0
+    for (;;) {
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, position)
+      if (bytesRead === 0) return false
+      const window = Buffer.concat([carry, chunk.subarray(0, bytesRead)])
+      if (INLINE_MEDIA_PATTERNS.some((pattern) => window.includes(pattern))) return true
+      carry = window.subarray(Math.max(0, window.length - overlap))
+      position += bytesRead
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * Before a save in the older format (media inline) is first rewritten without its media, keeps an untouched copy beside
+ * it: `<file>.pre-v5.39.2.bak`. To go back to an older version, rename the copy back. An existing copy is never replaced.
+ */
+const backUpLegacyFile = async (filePath) => {
+  const backupPath = `${filePath}${LEGACY_BACKUP_SUFFIX}`
+  if (await fs.stat(backupPath).then(() => true, () => false)) return
+  if (!(await fileHasInlineMedia(filePath))) return
+  const tempPath = `${backupPath}.tmp`
+  await fs.copyFile(filePath, tempPath)
+  await fs.rename(tempPath, backupPath)
+}
+
 const projectFolderName = (project) => {
   const name = safeSegment(project?.project?.name, 'Project')
   const id = safeSegment(project?.project?.id, 'project')
@@ -430,9 +473,12 @@ const saveProjectLibrary = async (root, payload) => {
     const projectDir = await projectDirectory(root, project.project)
     const manifest = await writeProjectAssets(projectDir, project)
     projectJson[projectId] = projectJsonWithoutStoredMedia(project, manifest)
-    await writeJsonText(path.join(projectDir, CONFIG_FOLDER, 'project.json'), projectJson[projectId])
+    const projectJsonPath = path.join(projectDir, CONFIG_FOLDER, 'project.json')
+    await backUpLegacyFile(projectJsonPath)
+    await writeJsonText(projectJsonPath, projectJson[projectId])
   }
 
+  await backUpLegacyFile(path.join(root, 'library.json'))
   await writeJson(path.join(root, 'library.json'), {
     currentProjectId: payload?.currentProjectId,
     projects: Object.fromEntries(Object.entries(projectJson).map(([projectId, json]) => [projectId, JSON.parse(json)])),
